@@ -26,6 +26,8 @@
   "Sign in to Spotify to load your music library.": "请登录 Spotify 以加载音乐库。",
   "Invalid Spotify authorization response. Sign in again.": "Spotify 授权响应无效，请重新登录。",
   "Spotify authorization expired or was refused. Sign in again.": "Spotify 授权已过期或被拒绝，请重新登录。",
+  "Spotify authorization is temporarily unavailable. Try again.": "Spotify 授权服务暂时不可用，请重试。",
+  "Spotify rejected this request. Try again.": "Spotify 拒绝了此次请求，请重试。",
   "Sign in to Spotify again.": "请重新登录 Spotify。",
   "A Spotify Premium account is required for playback control.": "播放控制需要 Spotify Premium（高级会员）账号。",
   "Spotify is limiting requests. Try again later.": "Spotify 正在限制请求，请稍后再试。",

@@ -1414,3 +1414,111 @@ test('Spotify Connect multi-device discovery, transfer, external playback routin
   await s.remotePlay({ids:['local-2']});
   assert.ok(s.commands.some(c=>c[0]==='play'&&c[1]==='spotify:track:local-2'));
 });
+
+test('auth refresh deduplicates concurrent 401 retries, preserves session on transient errors, and falls back to cached account profile',async()=>{
+  const from=source.indexOf('const API ='),to=source.indexOf('// --- Catalog Mapping',from);
+  assert(from>=0&&to>from);
+  const code=source.slice(from,to).replaceAll('export async function','async function').replaceAll('export function','function');
+  function createAuthHarness(fetchImpl,initialSession){
+    const store=new Map();
+    if(initialSession)store.set('session',initialSession);
+    const c={
+      Date,Math,Number,Set,Promise,Error,JSON,Object,String,Uint8Array,Uint32Array,URL,URLSearchParams,AbortController,
+      setTimeout:(fn)=>setTimeout(fn,0),
+      clearTimeout,
+      playGeneration:0,
+      image:items=>items?.[0]?.url,
+      stopSoloist(){},
+      warmupSoloist(){},
+      host:{
+        dir:'D:/plugin',
+        t:s=>s,
+        setting:k=>k==='clientId'?'cid-1':'',
+        storage:{get:k=>store.get(k),set:(k,v)=>store.set(k,v),remove:k=>store.delete(k)},
+        spawn:()=>{throw new Error('unexpected spawn');},
+      },
+      fetch:fetchImpl,
+    };
+    vm.runInNewContext(code+';globalThis.subject={tokens,access,api,account,signOut}',c);
+    return {subject:c.subject,store};
+  }
+
+  // 1. Concurrent 401s arriving staggered after the first refresh finishes must reuse the rotated access token instead of double-rotating refresh_token.
+  let tokenCalls=0;
+  let releaseSecond401;
+  const second401Gate=new Promise(r=>{releaseSecond401=r;});
+  const h1=createAuthHarness(async(url,opts)=>{
+    if(url.startsWith('https://accounts.spotify.com/api/token')){
+      tokenCalls++;
+      return {ok:true,status:200,text:async()=>JSON.stringify({access_token:`fresh-${tokenCalls}`,refresh_token:`rot-${tokenCalls}`,expires_in:3600})};
+    }
+    const auth=opts.headers.authorization;
+    if(url.includes('/me/slow')&&auth==='Bearer old-tok'){
+      await second401Gate;
+      return {ok:false,status:401,text:async()=>JSON.stringify({error:{status:401,message:'The access token expired'}})};
+    }
+    if(auth==='Bearer old-tok'){
+      return {ok:false,status:401,text:async()=>JSON.stringify({error:{status:401,message:'The access token expired'}})};
+    }
+    return {ok:true,status:200,text:async()=>JSON.stringify({ok:true,auth})};
+  },{access:'old-tok',refresh:'r0',expiresAt:Date.now()+600000});
+
+  const pFast=h1.subject.api('GET','/me/fast');
+  const pSlow=h1.subject.api('GET','/me/slow');
+  const fastRes=await pFast;
+  assert.equal(fastRes.auth,'Bearer fresh-1');
+  assert.equal(tokenCalls,1);
+  // Release the staggered 401 AFTER the first refresh has already settled and cleared `refreshing`.
+  releaseSecond401();
+  const slowRes=await pSlow;
+  assert.equal(slowRes.auth,'Bearer fresh-1');
+  assert.equal(tokenCalls,1,'staggered 401 must reuse rotated access token without another PKCE refresh');
+  assert.equal(h1.store.get('session').refresh,'rot-1');
+
+  // 2. Transient 5xx during token refresh retries once and succeeds; persistent 503/429 or secondary API 401 keeps session intact without throwing signIn.
+  let refreshAttempt=0;
+  const h2=createAuthHarness(async(url)=>{
+    if(url.startsWith('https://accounts.spotify.com/api/token')){
+      refreshAttempt++;
+      if(refreshAttempt===1)return {ok:false,status:502,text:async()=>'<html>Bad Gateway</html>'};
+      if(refreshAttempt===2)return {ok:true,status:200,text:async()=>JSON.stringify({access_token:'recovered-tok',refresh_token:'r-rec',expires_in:3600})};
+      if(refreshAttempt===3)return {ok:true,status:200,text:async()=>JSON.stringify({access_token:'recovered-tok-2',refresh_token:'r-rec-2',expires_in:3600})};
+      if(refreshAttempt===4)return {ok:false,status:429,text:async()=>JSON.stringify({error:'rate_limited'})};
+      return {ok:false,status:503,text:async()=>JSON.stringify({error:'temporarily_unavailable'})};
+    }
+    if(url.endsWith('/me'))return {ok:true,status:200,text:async()=>JSON.stringify({id:'u1',display_name:'Alice',images:[{url:'https://img/a.png'}]})};
+    return {ok:false,status:401,text:async()=>JSON.stringify({error:{status:401,message:'Temporary edge 401'}})};
+  },{access:'expired',refresh:'r1',expiresAt:0});
+
+  const profile=await h2.subject.account();
+  assert.equal(profile.id,'u1');
+  assert.equal(profile.name,'Alice');
+  assert.equal(refreshAttempt,2,'502 during refresh should retry once and recover');
+  assert.equal(h2.store.get('accountProfile').name,'Alice');
+
+  // Repeated 401 from an API endpoint even after refresh succeeds must NOT wipe session or throw signIn.
+  await assert.rejects(h2.subject.api('GET','/me/player/devices'),e=>e.status===401&&e.code!=='signIn');
+  assert.equal(h2.store.has('session'),true,'API 401 must not delete session');
+  assert.equal(h2.store.get('session').refresh,'r-rec-2');
+
+  // Force refresh hits 429 -> must keep session and not throw signIn; account() falls back to cached profile on 503.
+  h2.store.set('session',{access:'expired',refresh:'r-rec-2',expiresAt:0});
+  await assert.rejects(h2.subject.access(false),e=>e.code!=='signIn'&&/limiting requests/.test(e.message));
+  assert.equal(h2.store.has('session'),true,'429 on refresh must preserve session');
+  const cachedAccount=await h2.subject.account();
+  assert.equal(cachedAccount.id,'u1');
+  assert.equal(cachedAccount.name,'Alice');
+  assert.equal(h2.store.has('session'),true,'503 on refresh must preserve session');
+
+  // 3. Explicit invalid_grant clears session + accountProfile and throws signIn (account() must not hide it behind cache).
+  const h3=createAuthHarness(async(url)=>{
+    if(url.startsWith('https://accounts.spotify.com/api/token')){
+      return {ok:false,status:400,text:async()=>JSON.stringify({error:'invalid_grant',error_description:'Refresh token revoked'})};
+    }
+    throw new Error('should not call API');
+  },{access:'expired',refresh:'revoked-r',expiresAt:0});
+  h3.store.set('accountProfile',{id:'u1',name:'Alice',page:'soloist'});
+  await assert.rejects(h3.subject.account(),e=>e.code==='signIn');
+  assert.equal(h3.store.has('session'),false,'invalid_grant must remove session');
+  assert.equal(h3.store.has('accountProfile'),false,'invalid_grant must remove cached profile');
+});

@@ -187,31 +187,75 @@ async function timedFetch(url, options, deadline = Date.now() + 8000) {
     throw e;
   } finally { clearTimeout(timer); }
 }
+const TOKEN_REFRESH_TIMEOUT = 20000;
+const AUTH_FATAL_ERRORS = new Set(["invalid_grant", "invalid_client", "unauthorized_client"]);
 let authGeneration = 0;
 let refreshing = null;
 async function tokens(params, generation = authGeneration) {
-  const { response: r, text } = await timedFetch(`${AUTH}/api/token`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: clientId(), ...params }).toString() });
-  let value; try { value = JSON.parse(text); } catch { throw new Error(t("Invalid Spotify authorization response. Sign in again.")); }
+  const isRefresh = params.grant_type === "refresh_token";
+  const body = new URLSearchParams({ client_id: clientId(), ...params }).toString();
+  let r, text;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    ({ response: r, text } = await timedFetch(
+      `${AUTH}/api/token`,
+      { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body },
+      Date.now() + TOKEN_REFRESH_TIMEOUT,
+    ));
+    if (r.status < 500 || !isRefresh || attempt > 0) break;
+    await delay(400);
+    if (generation !== authGeneration) throw problem("signIn", "Sign in to Spotify to load your music library.");
+  }
+  let value = null;
+  try { value = text ? JSON.parse(text) : null; } catch { value = null; }
   if (!r.ok) {
-    if (value.error === "invalid_grant" && generation === authGeneration) host.storage.remove("session");
-    throw problem("signIn", "Spotify authorization expired or was refused. Sign in again.");
+    if (r.status === 429) throw new Error(t("Spotify is limiting requests. Try again later."));
+    const errCode = value?.error || "";
+    if (!isRefresh || AUTH_FATAL_ERRORS.has(errCode)) {
+      if (isRefresh && generation === authGeneration) {
+        host.storage.remove("session");
+        host.storage.remove("accountProfile");
+      }
+      throw problem("signIn", "Spotify authorization expired or was refused. Sign in again.");
+    }
+    throw new Error(t("Spotify authorization is temporarily unavailable. Try again."));
+  }
+  if (!value?.access_token) {
+    throw new Error(t(isRefresh ? "Spotify authorization is temporarily unavailable. Try again." : "Invalid Spotify authorization response. Sign in again."));
   }
   return value;
 }
 function saveTokens(value, previous = {}, generation = authGeneration) {
   if (generation !== authGeneration) throw problem("signIn", "Sign in to Spotify to load your music library.");
-  const session = { access: value.access_token, refresh: value.refresh_token || previous.refresh, expiresAt: Date.now() + value.expires_in * 1000 };
+  if (!value?.access_token) throw new Error(t("Spotify authorization is temporarily unavailable. Try again."));
+  const ttlSec = Number(value.expires_in);
+  const expiresInMs = Number.isFinite(ttlSec) && ttlSec > 0 ? ttlSec * 1000 : 3600 * 1000;
+  const session = {
+    access: value.access_token,
+    refresh: value.refresh_token || previous.refresh || "",
+    expiresAt: Date.now() + expiresInMs,
+  };
   host.storage.set("session", session);
   return session;
 }
-async function access(force = false) {
+async function access(force = false, failedAccess = "") {
   const generation = authGeneration;
   let s = host.storage.get("session");
   if (!s) throw problem("signIn", "Sign in to Spotify to load your music library.");
-  if (force || s.expiresAt < Date.now() + 60000) {
+  if (force && failedAccess && s.access && s.access !== failedAccess && Number.isFinite(s.expiresAt) && s.expiresAt >= Date.now() + 60000) {
+    return s.access;
+  }
+  if (force || !s.access || !Number.isFinite(s.expiresAt) || s.expiresAt < Date.now() + 60000) {
+    if (!s.refresh) {
+      if (generation === authGeneration) {
+        host.storage.remove("session");
+        host.storage.remove("accountProfile");
+      }
+      throw problem("signIn", "Spotify authorization expired or was refused. Sign in again.");
+    }
     if (!refreshing || refreshing.generation !== generation) {
-      const pending = tokens({ grant_type: "refresh_token", refresh_token: s.refresh }, generation)
-        .then(v => saveTokens(v, s, generation))
+      const snapshot = s;
+      const pending = tokens({ grant_type: "refresh_token", refresh_token: snapshot.refresh }, generation)
+        .then(v => saveTokens(v, snapshot, generation))
         .finally(() => { if (refreshing?.promise === pending) refreshing = null; });
       refreshing = { generation, promise: pending };
     }
@@ -224,10 +268,10 @@ async function api(method, path, body, query, deadline = Date.now() + 12000) {
   const url = new URL(path.startsWith("https://") ? path : API + path);
   if (url.origin !== "https://api.spotify.com") throw new Error("Unexpected Spotify API origin");
   for (const [key, value] of Object.entries(query || {})) if (value !== undefined) url.searchParams.set(key, String(value));
-  const generation = authGeneration;
-  let r, text;
+  let r, text, lastToken = "";
   for (let attempt = 0; attempt < 2; attempt++) {
-    const token = await access(attempt > 0);
+    const token = await access(attempt > 0, lastToken);
+    lastToken = token;
     if (Date.now() >= deadline) throw new Error(t("Spotify request timed out. Try again."));
     const result = await timedFetch(url.href, { method, headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) }, deadline);
     r = result.response; text = result.text;
@@ -235,7 +279,12 @@ async function api(method, path, body, query, deadline = Date.now() + 12000) {
   }
   let data; try { data = text ? JSON.parse(text) : null; } catch { data = null; }
   if (!r.ok) {
-    if (r.status === 401) { if (generation === authGeneration) host.storage.remove("session"); throw problem("signIn", "Sign in to Spotify again."); }
+    if (r.status === 401) {
+      const e = new Error(data?.error?.message || t("Spotify rejected this request. Try again."));
+      e.status = 401;
+      e.reason = data?.error?.reason || "";
+      throw e;
+    }
     if (r.status === 403 && data?.error?.reason === "PREMIUM_REQUIRED") throw new Error(t("A Spotify Premium account is required for playback control."));
     if (r.status === 429) throw new Error(t("Spotify is limiting requests. Try again later."));
     const e = new Error(data?.error?.message || `Spotify HTTP ${r.status}`); e.status = r.status; e.reason = data?.error?.reason || ""; throw e;
@@ -262,6 +311,7 @@ export function signOut() {
   refreshing = null;
   host.storage.remove("session");
   host.storage.remove("me");
+  host.storage.remove("accountProfile");
   if (typeof suggestCache !== "undefined") suggestCache.clear();
   if (typeof resetConnectTarget === "function") resetConnectTarget();
 }
@@ -277,8 +327,20 @@ export function setSetting({ key, value }) {
 }
 export async function account() {
   if (!host.storage.get("session")) return null;
-  const me = await api("GET", "/me"); host.storage.set("me", me.id);
-  return { id: me.id, name: me.display_name || me.id, imageUrl: image(me.images), page: "soloist" };
+  try {
+    const me = await api("GET", "/me");
+    host.storage.set("me", me.id);
+    const profile = { id: me.id, name: me.display_name || me.id, imageUrl: image(me.images), page: "soloist" };
+    host.storage.set("accountProfile", profile);
+    return profile;
+  } catch (e) {
+    if (e?.code === "signIn" || e?.code === "setup" || !host.storage.get("session")) throw e;
+    const cached = host.storage.get("accountProfile");
+    if (cached?.id) return cached;
+    const meId = host.storage.get("me");
+    if (meId) return { id: meId, name: meId, page: "soloist" };
+    throw e;
+  }
 }
 // --- Catalog Mapping & Library Endpoints ---
 const image = items => items?.[0]?.url;
